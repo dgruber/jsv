@@ -34,6 +34,7 @@ package jsv
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 )
@@ -263,8 +264,8 @@ func Run(checkEnvironment bool, verificationFunction func(), onStartFunction fun
 
 	for hasInput && !abort {
 		/* get input from stdin */
-		line, isPrefix, err := in.ReadLine()
-		if err == nil && !isPrefix {
+		line, err := readCommand(in)
+		if err == nil {
 			//out.Write(line)
 			//out.Flush()
 
@@ -312,10 +313,24 @@ func Run(checkEnvironment bool, verificationFunction func(), onStartFunction fun
 			sendCommand("ERROR JSV script got unknown command xy")
 			abort = true
 		} else {
-			/* buffer should always be big enough, we treat it like an input error */
+			/* end of input or read error */
 			hasInput = false
 		}
 	}
+}
+
+// readCommand reads one complete line from r and returns it without the
+// trailing line break. Unlike bufio.Reader.ReadLine() it is not limited by
+// the size of the reader's buffer, so a PARAM or ENV line with a value
+// longer than 4096 bytes is returned in one piece instead of being cut.
+// A last line without a line break is returned as well; io.EOF is only
+// returned when there is no data left at all.
+func readCommand(r *bufio.Reader) (string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil && !(err == io.EOF && line != "") {
+		return "", err
+	}
+	return strings.TrimRight(line, "\r\n"), nil
 }
 
 // IsParam checks if the given parameter is requested by the job.
