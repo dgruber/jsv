@@ -155,3 +155,21 @@ func TestLogfileSafe(t *testing.T) {
 		t.Errorf("the log was written through a symbolic link")
 	}
 }
+
+// TestNoLineBreakSent checks that a value with a line break is never sent,
+// as it would add protocol lines of its own.
+func TestNoLineBreakSent(t *testing.T) {
+	var output bytes.Buffer
+	out = bufio.NewWriter(&output)
+	commandList = map[string]string{}
+
+	SetParam("N", "x\nRESULT STATE ACCEPT forged")
+	SetParam("M", "ok")
+	got := output.String()
+	if strings.Contains(got, "RESULT STATE ACCEPT forged") {
+		t.Errorf("the forged line was sent: %q", got)
+	}
+	if !strings.HasPrefix(got, "ERROR ") || !strings.Contains(got, "PARAM M ok\n") {
+		t.Errorf("unexpected output %q", got)
+	}
+}

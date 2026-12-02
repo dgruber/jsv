@@ -130,6 +130,12 @@ func scriptLog(param string, param2 string) {
 
 // sendCommand sends the given parameter (command) to STDOUT.
 func sendCommand(param string) {
+	// A value with a line break would add protocol lines of its own; such a
+	// line is never sent, the JSV reports an error and the job is rejected.
+	if strings.ContainsAny(param, "\r\n") {
+		scriptLog("<<< ", "refusing to send a line with a line break")
+		param = "ERROR JSV script tried to send a value with a line break"
+	}
 	/* echo $@ */
 	out.WriteString(param + "\n")
 	out.Flush()
