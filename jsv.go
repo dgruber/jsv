@@ -370,18 +370,73 @@ func SubIsParam(param, subParam string) bool {
 	return exists
 }
 
+// subEntry is one entry of a sub-parameter list like l_hard: its name
+// and, if the entry has an "=", its value.
+type subEntry struct {
+	name     string
+	value    string
+	hasValue bool
+}
+
+// parseSubParams splits a sub-parameter list into its entries, in their
+// order. Like qmaster it splits only at commas outside of brackets, so a
+// resource map request "gpu=4[id=a,b]" or a string match "h=node[1,2]"
+// stays one entry, and an unmatched "]" never takes the bracket depth below
+// 0. Each entry is split at its first "=" only (CS-3320).
+func parseSubParams(list string) []subEntry {
+	var entries []subEntry
+	add := func(item string) {
+		if item == "" {
+			return
+		}
+		if name, value, found := strings.Cut(item, "="); found {
+			entries = append(entries, subEntry{name: name, value: value, hasValue: true})
+		} else {
+			entries = append(entries, subEntry{name: item})
+		}
+	}
+	depth := 0
+	start := 0
+	for i, c := range list {
+		switch c {
+		case '[':
+			depth++
+		case ']':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				add(list[start:i])
+				start = i + 1
+			}
+		}
+	}
+	add(list[start:])
+	return entries
+}
+
+// formatSubParams writes sub-parameter entries back into a list.
+func formatSubParams(entries []subEntry) string {
+	items := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.hasValue {
+			items = append(items, e.name+"="+e.value)
+		} else {
+			items = append(items, e.name)
+		}
+	}
+	return strings.Join(items, ",")
+}
+
 // SubGetParam returns the value of a sub-parameter.
 // Example: qsub -l h_vmem=1G ...
 // JSV_sub_get_param("l", "h_vmem") == "1G"
 func SubGetParam(param, subParam string) (string, bool) {
 	if value, exists := GetParam(param); exists {
-		for _, pair := range strings.Split(value, ",") {
-			sub := strings.Split(pair, "=")
-			if sub[0] == subParam {
-				if len(sub) >= 2 {
-					return sub[1], true
-				}
-				return "", true
+		for _, e := range parseSubParams(value) {
+			if e.name == subParam {
+				return e.value, true
 			}
 		}
 	}
@@ -392,17 +447,19 @@ func SubGetParam(param, subParam string) (string, bool) {
 // removing h_vmem from l_hard request list).
 func SubDelParam(param, subParam string) {
 	// only remove when the sub parameter is defined
-	if subValue, exists := SubGetParam(param, subParam); exists {
-		if subParamList, isParam := GetParam(param); isParam {
-			// replace value with "" . remove ",," and "," at the beginning
-			// or end of the string
-			newSubList := strings.Replace(subParamList, subParam+"="+subValue, "", 1)
-			cleanedUpSubList := strings.Replace(newSubList, ",,", ",", -1)
-			// beginning and end
-			if strings.HasPrefix(cleanedUpSubList, ",") {
-				cleanedUpSubList = strings.Trim(cleanedUpSubList, ",")
+	if value, exists := GetParam(param); exists {
+		entries := parseSubParams(value)
+		kept := entries[:0]
+		found := false
+		for _, e := range entries {
+			if e.name == subParam {
+				found = true
+				continue
 			}
-			SetParam(param, cleanedUpSubList)
+			kept = append(kept, e)
+		}
+		if found {
+			SetParam(param, formatSubParams(kept))
 		}
 	}
 }
@@ -412,28 +469,23 @@ func SubDelParam(param, subParam string) {
 // like a resource request (qsub -l h_vmem=1G ...). In this case the
 // function would be called like:
 // JSV_sub_add_param("l", "h_vmem", "1G")
+// An existing sub parameter is changed in place, a new one is appended.
 func SubAddParam(param, subParam, value string) {
-	// Add the parameter, overwrite, or append to the
-	// sublist.
-	if subValue, exists := SubGetParam(param, subParam); exists {
-		// Overwrite this sub parameter if it is changed only.
-		if subValue == value {
-			// the old value is the same than the new one
+	list, _ := GetParam(param)
+	entries := parseSubParams(list)
+	for i, e := range entries {
+		if e.name == subParam {
+			if e.hasValue && e.value == value {
+				// the old value is the same than the new one
+				return
+			}
+			entries[i] = subEntry{name: subParam, value: value, hasValue: true}
+			SetParam(param, formatSubParams(entries))
 			return
 		}
-		v, _ := GetParam(param)
-		// replace "..,h_vmem=1G,..." by "..,h_vmem=2G,.."
-		newSubList := strings.Replace(v, subParam+"="+subValue, subParam+"="+value, 1)
-		SetParam(param, newSubList)
-
-		return
-	} else if subParamList, isParam := GetParam(param); isParam {
-		// Append the sub parameter to existing list.
-		SetParam(param, subParamList+","+subParam+"="+value)
-		return
 	}
-	// Add parameter. It is the first sub-parameter.
-	SetParam(param, subParam+"="+value)
+	entries = append(entries, subEntry{name: subParam, value: value, hasValue: true})
+	SetParam(param, formatSubParams(entries))
 }
 
 // IsEnv returns true in the case the given environment variable

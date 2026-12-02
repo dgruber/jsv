@@ -84,3 +84,35 @@ func TestRunLongParamAndEnv(t *testing.T) {
 		t.Errorf("no RESULT STATE ACCEPT in the output: %q", output.String())
 	}
 }
+
+// TestSubParams checks the sub-parameter functions on lists with brackets
+// and on names that are part of other names (CS-3320).
+func TestSubParams(t *testing.T) {
+	var output bytes.Buffer
+	out = bufio.NewWriter(&output)
+
+	commandList = map[string]string{"l_hard": "gpu=4[id=a,b],h_mem=1,mem=1,arch=lx|],h_vmem=1G"}
+
+	if v, ok := SubGetParam("l_hard", "gpu"); !ok || v != "4[id=a,b]" {
+		t.Errorf("gpu is %q (%v), expected 4[id=a,b]", v, ok)
+	}
+	if _, ok := SubGetParam("l_hard", "b]"); ok {
+		t.Errorf("a piece of the resource map was taken for a sub parameter")
+	}
+	if v, ok := SubGetParam("l_hard", "h_vmem"); !ok || v != "1G" {
+		t.Errorf("h_vmem behind an unmatched ] is %q (%v), expected 1G", v, ok)
+	}
+
+	SubAddParam("l_hard", "mem", "2")
+	if got, _ := GetParam("l_hard"); got != "gpu=4[id=a,b],h_mem=1,mem=2,arch=lx|],h_vmem=1G" {
+		t.Errorf("changing mem gave %q", got)
+	}
+	SubDelParam("l_hard", "mem")
+	if got, _ := GetParam("l_hard"); got != "gpu=4[id=a,b],h_mem=1,arch=lx|],h_vmem=1G" {
+		t.Errorf("deleting mem gave %q", got)
+	}
+	SubAddParam("l_hard", "h_rt", "100")
+	if got, _ := GetParam("l_hard"); got != "gpu=4[id=a,b],h_mem=1,arch=lx|],h_vmem=1G,h_rt=100" {
+		t.Errorf("adding h_rt gave %q", got)
+	}
+}
