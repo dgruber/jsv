@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -114,5 +115,43 @@ func TestSubParams(t *testing.T) {
 	SubAddParam("l_hard", "h_rt", "100")
 	if got, _ := GetParam("l_hard"); got != "gpu=4[id=a,b],h_mem=1,arch=lx|],h_vmem=1G,h_rt=100" {
 		t.Errorf("adding h_rt gave %q", got)
+	}
+}
+
+// TestLogfileSafe checks that logging creates a private file, appends both
+// parts of a log line and never writes through a symbolic link.
+func TestLogfileSafe(t *testing.T) {
+	dir := t.TempDir()
+	run := func(logfile string) {
+		Logfile = logfile
+		LoggingEnabled = true
+		log = nil
+		var output bytes.Buffer
+		in = bufio.NewReader(strings.NewReader("START\nBEGIN\nQUIT\n"))
+		out = bufio.NewWriter(&output)
+		state = initialized
+		Run(true, func() { Accept("") }, nil)
+		LoggingEnabled = false
+	}
+
+	run(dir + "/jsv.log")
+	st, err := os.Stat(dir + "/jsv.log")
+	if err != nil {
+		t.Fatalf("no log file: %v", err)
+	}
+	if st.Mode().Perm() != 0600 {
+		t.Errorf("the log file has mode %o, expected 600", st.Mode().Perm())
+	}
+	content, _ := os.ReadFile(dir + "/jsv.log")
+	if !strings.Contains(string(content), "<<< RESULT STATE ACCEPT") {
+		t.Errorf("the log lacks the sent RESULT line: %q", content)
+	}
+
+	if err := os.Symlink(dir+"/target", dir+"/link.log"); err != nil {
+		t.Fatal(err)
+	}
+	run(dir + "/link.log")
+	if _, err := os.Stat(dir + "/target"); err == nil {
+		t.Errorf("the log was written through a symbolic link")
 	}
 }

@@ -64,7 +64,7 @@ var LoggingEnabled = false
 
 // Logfile is the path to the logfile which should be used
 // for logging when LoggingEnabled is set to true.
-var Logfile = "/tmp/jsv_logfile.log"
+var Logfile = fmt.Sprintf("/tmp/jsv_%d.log", os.Getpid())
 
 // Available parameters:
 // var jsv_cli_params = "a ar A b ckpt cwd C display dl e hard h hold_jid hold_jid_ad i inherit j jc js m M masterq notify now N noshell nostdin o ot P p pty R r shell sync S t tc terse u w wd"
@@ -122,7 +122,8 @@ func handleBeginCommand(verificationCommand func()) {
 func scriptLog(param string, param2 string) {
 	if LoggingEnabled == true && log != nil {
 		log.WriteString(param)
-		log.WriteString(param)
+		log.WriteString(param2)
+		log.WriteString("\n")
 		log.Flush()
 	}
 }
@@ -249,15 +250,19 @@ func Run(checkEnvironment bool, verificationFunction func(), onStartFunction fun
 
 	// enable logging
 	if LoggingEnabled {
-		lf, err := os.Open(Logfile)
-		if err != nil {
-			lf, err = os.Create(Logfile)
-			if err != nil {
-				// error logfile can't be opened - disable logging
-				LoggingEnabled = false
+		// The log holds job data: append to a file of this process' user only,
+		// create it with mode 0600 and never through a symbolic link.
+		lf, err := os.OpenFile(Logfile, os.O_WRONLY|os.O_CREATE|os.O_APPEND|oNoFollow, 0600)
+		if err == nil {
+			if st, serr := lf.Stat(); serr != nil || !ownedByMe(st) {
+				lf.Close()
+				err = fmt.Errorf("log file %s belongs to another user", Logfile)
 			}
 		}
-		if LoggingEnabled {
+		if err != nil {
+			// error logfile can't be opened - disable logging
+			LoggingEnabled = false
+		} else {
 			log = bufio.NewWriter(lf)
 		}
 	}
