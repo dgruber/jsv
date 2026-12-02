@@ -36,6 +36,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -150,7 +151,7 @@ func handleEnvCommand(line string) {
 		if len(tokens) == 4 {
 			if tokens[1] == "ADD" {
 				// add a new variable
-				environmentList[tokens[2]] = tokens[3]
+				environmentList[tokens[2]] = decodeEnvValue(tokens[3])
 			}
 		}
 	} else {
@@ -515,13 +516,13 @@ func GetEnv(envVar string) (string, bool) {
 // AddEnv adds an environment variable to a job.
 func AddEnv(envVar, value string) {
 	environmentList[envVar] = value
-	sendCommand("ENV ADD " + envVar + " " + value)
+	sendCommand("ENV ADD " + envVar + " " + encodeEnvValue(value))
 }
 
 // ModEnv modifies an environment variable of a job.
 func ModEnv(envVar, value string) {
 	environmentList[envVar] = value
-	sendCommand("ENV MOD " + envVar + " " + value)
+	sendCommand("ENV MOD " + envVar + " " + encodeEnvValue(value))
 }
 
 // DelEnv removes an environment variable from a job.
@@ -626,4 +627,72 @@ func LogWarning(message string) {
 // file of qmaster if the log level allows it.
 func LogError(message string) {
 	sendCommand("LOG ERROR " + message)
+}
+
+// envEscapes maps the characters that are escaped in environment values of
+// the JSV protocol to the letter of their escape sequence.
+var envEscapes = map[byte]byte{'\\': '\\', '\n': 'n', '\r': 'r', '\t': 't', '\a': 'a', '\b': 'b', '\v': 'v'}
+
+// envValuesEscaped reports whether the other side escapes environment values
+// in both directions. It does so from protocol version 1.1 on; with version
+// 1.0, or without a valid version, the values are passed on as they are. The
+// VERSION parameter is sent for each job before the first ENV command.
+func envValuesEscaped() bool {
+	majorText, minorText, found := strings.Cut(commandList["VERSION"], ".")
+	if !found {
+		return false
+	}
+	major, majorErr := strconv.Atoi(majorText)
+	minor, minorErr := strconv.Atoi(minorText)
+	if majorErr != nil || minorErr != nil {
+		return false
+	}
+	return major > 1 || (major == 1 && minor >= 1)
+}
+
+// encodeEnvValue escapes an environment value for the JSV protocol: a
+// backslash and the control characters become two-character sequences, so a
+// value never contains a line break and a literal "\n" stays one. Before
+// protocol version 1.1 the value is returned as it is.
+func encodeEnvValue(value string) string {
+	if !envValuesEscaped() {
+		return value
+	}
+	var b strings.Builder
+	for i := 0; i < len(value); i++ {
+		if letter, ok := envEscapes[value[i]]; ok {
+			b.WriteByte('\\')
+			b.WriteByte(letter)
+		} else {
+			b.WriteByte(value[i])
+		}
+	}
+	return b.String()
+}
+
+// decodeEnvValue reverses encodeEnvValue in one pass; an unknown sequence is
+// kept as it is. Before protocol version 1.1 the value is returned as it is.
+func decodeEnvValue(value string) string {
+	if !envValuesEscaped() {
+		return value
+	}
+	var b strings.Builder
+	for i := 0; i < len(value); i++ {
+		if value[i] == '\\' && i+1 < len(value) {
+			decoded := byte(0)
+			for c, letter := range envEscapes {
+				if letter == value[i+1] {
+					decoded = c
+					break
+				}
+			}
+			if decoded != 0 {
+				b.WriteByte(decoded)
+				i++
+				continue
+			}
+		}
+		b.WriteByte(value[i])
+	}
+	return b.String()
 }

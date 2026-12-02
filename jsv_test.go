@@ -173,3 +173,70 @@ func TestNoLineBreakSent(t *testing.T) {
 		t.Errorf("unexpected output %q", got)
 	}
 }
+
+// TestEnvEscaping checks that environment values are decoded when received
+// and encoded when sent from protocol version 1.1 on, and passed on as they
+// are with an older, missing or invalid version.
+func TestEnvEscaping(t *testing.T) {
+	const sent = `C:\dir a\tb\\nc`
+	const decoded = "C:\\dir a\tb\\nc"
+
+	tests := []struct {
+		name    string
+		version string // the PARAM line, empty for none
+		want    string // the value the JSV sees
+		answer  string // the ENV MOD line for that value with `\x` appended
+	}{
+		{"1.1", "PARAM VERSION 1.1\n", decoded, `ENV MOD V C:\\dir a\tb\\nc\\x`},
+		{"1.10", "PARAM VERSION 1.10\n", decoded, `ENV MOD V C:\\dir a\tb\\nc\\x`},
+		{"2.0", "PARAM VERSION 2.0\n", decoded, `ENV MOD V C:\\dir a\tb\\nc\\x`},
+		{"1.0", "PARAM VERSION 1.0\n", sent, `ENV MOD V ` + sent + `\x`},
+		{"missing", "", sent, `ENV MOD V ` + sent + `\x`},
+		{"invalid", "PARAM VERSION x.y\n", sent, `ENV MOD V ` + sent + `\x`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			input := "START\n" + tc.version + "ENV ADD V " + sent + "\nBEGIN\nQUIT\n"
+			in = bufio.NewReader(strings.NewReader(input))
+			out = bufio.NewWriter(&output)
+			state = initialized
+
+			var got string
+			Run(true, func() {
+				got, _ = GetEnv("V")
+				ModEnv("V", got+`\x`)
+				Accept("")
+			}, nil)
+
+			if got != tc.want {
+				t.Errorf("the value is %q, expected %q", got, tc.want)
+			}
+			if !strings.Contains(output.String(), tc.answer+"\n") {
+				t.Errorf("expected the line %q in %q", tc.answer, output.String())
+			}
+		})
+	}
+}
+
+// TestEnvEscapingPerJob checks that the protocol version of one job is not
+// used for the next one of the same JSV process.
+func TestEnvEscapingPerJob(t *testing.T) {
+	var output bytes.Buffer
+	input := "START\nPARAM VERSION 1.1\nENV ADD V a\\tb\nBEGIN\n" +
+		"START\nENV ADD V a\\tb\nBEGIN\nQUIT\n"
+	in = bufio.NewReader(strings.NewReader(input))
+	out = bufio.NewWriter(&output)
+	state = initialized
+
+	var got []string
+	Run(true, func() {
+		value, _ := GetEnv("V")
+		got = append(got, value)
+		Accept("")
+	}, nil)
+
+	if len(got) != 2 || got[0] != "a\tb" || got[1] != `a\tb` {
+		t.Errorf("the values are %q, expected the first decoded and the second as sent", got)
+	}
+}
