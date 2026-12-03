@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -82,5 +83,182 @@ func TestRunLongParamAndEnv(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), "RESULT STATE ACCEPT") {
 		t.Errorf("no RESULT STATE ACCEPT in the output: %q", output.String())
+	}
+}
+
+// TestSubParams checks the sub-parameter functions on lists with brackets
+// and on names that are part of other names (CS-3320).
+func TestSubParams(t *testing.T) {
+	var output bytes.Buffer
+	out = bufio.NewWriter(&output)
+
+	commandList = map[string]string{"l_hard": "gpu=4[id=a,b],h_mem=1,mem=1,arch=lx|],h_vmem=1G"}
+
+	if v, ok := SubGetParam("l_hard", "gpu"); !ok || v != "4[id=a,b]" {
+		t.Errorf("gpu is %q (%v), expected 4[id=a,b]", v, ok)
+	}
+	if _, ok := SubGetParam("l_hard", "b]"); ok {
+		t.Errorf("a piece of the resource map was taken for a sub parameter")
+	}
+	if v, ok := SubGetParam("l_hard", "h_vmem"); !ok || v != "1G" {
+		t.Errorf("h_vmem behind an unmatched ] is %q (%v), expected 1G", v, ok)
+	}
+
+	SubAddParam("l_hard", "mem", "2")
+	if got, _ := GetParam("l_hard"); got != "gpu=4[id=a,b],h_mem=1,mem=2,arch=lx|],h_vmem=1G" {
+		t.Errorf("changing mem gave %q", got)
+	}
+	SubDelParam("l_hard", "mem")
+	if got, _ := GetParam("l_hard"); got != "gpu=4[id=a,b],h_mem=1,arch=lx|],h_vmem=1G" {
+		t.Errorf("deleting mem gave %q", got)
+	}
+	SubAddParam("l_hard", "h_rt", "100")
+	if got, _ := GetParam("l_hard"); got != "gpu=4[id=a,b],h_mem=1,arch=lx|],h_vmem=1G,h_rt=100" {
+		t.Errorf("adding h_rt gave %q", got)
+	}
+}
+
+// TestLogfileSafe checks that logging creates a private file, appends both
+// parts of a log line and never writes through a symbolic link.
+func TestLogfileSafe(t *testing.T) {
+	dir := t.TempDir()
+	run := func(logfile string) {
+		Logfile = logfile
+		LoggingEnabled = true
+		log = nil
+		var output bytes.Buffer
+		in = bufio.NewReader(strings.NewReader("START\nBEGIN\nQUIT\n"))
+		out = bufio.NewWriter(&output)
+		state = initialized
+		Run(true, func() { Accept("") }, nil)
+		LoggingEnabled = false
+	}
+
+	run(dir + "/jsv.log")
+	st, err := os.Stat(dir + "/jsv.log")
+	if err != nil {
+		t.Fatalf("no log file: %v", err)
+	}
+	if st.Mode().Perm() != 0600 {
+		t.Errorf("the log file has mode %o, expected 600", st.Mode().Perm())
+	}
+	content, _ := os.ReadFile(dir + "/jsv.log")
+	if !strings.Contains(string(content), "<<< RESULT STATE ACCEPT") {
+		t.Errorf("the log lacks the sent RESULT line: %q", content)
+	}
+
+	if err := os.Symlink(dir+"/target", dir+"/link.log"); err != nil {
+		t.Fatal(err)
+	}
+	run(dir + "/link.log")
+	if _, err := os.Stat(dir + "/target"); err == nil {
+		t.Errorf("the log was written through a symbolic link")
+	}
+}
+
+// TestNoLineBreakSent checks that a value with a line break is never sent,
+// as it would add protocol lines of its own.
+func TestNoLineBreakSent(t *testing.T) {
+	var output bytes.Buffer
+	out = bufio.NewWriter(&output)
+	commandList = map[string]string{}
+
+	SetParam("N", "x\nRESULT STATE ACCEPT forged")
+	SetParam("M", "ok")
+	got := output.String()
+	if strings.Contains(got, "RESULT STATE ACCEPT forged") {
+		t.Errorf("the forged line was sent: %q", got)
+	}
+	if !strings.HasPrefix(got, "ERROR ") || !strings.Contains(got, "PARAM M ok\n") {
+		t.Errorf("unexpected output %q", got)
+	}
+}
+
+// TestEnvEscaping checks that environment values are decoded when received
+// and encoded when sent from protocol version 1.1 on, and passed on as they
+// are with an older, missing or invalid version.
+func TestEnvEscaping(t *testing.T) {
+	const sent = `C:\dir a\tb\\nc`
+	const decoded = "C:\\dir a\tb\\nc"
+
+	tests := []struct {
+		name    string
+		version string // the PARAM line, empty for none
+		want    string // the value the JSV sees
+		answer  string // the ENV MOD line for that value with `\x` appended
+	}{
+		{"1.1", "PARAM VERSION 1.1\n", decoded, `ENV MOD V C:\\dir a\tb\\nc\\x`},
+		{"1.10", "PARAM VERSION 1.10\n", decoded, `ENV MOD V C:\\dir a\tb\\nc\\x`},
+		{"2.0", "PARAM VERSION 2.0\n", decoded, `ENV MOD V C:\\dir a\tb\\nc\\x`},
+		{"1.0", "PARAM VERSION 1.0\n", sent, `ENV MOD V ` + sent + `\x`},
+		{"missing", "", sent, `ENV MOD V ` + sent + `\x`},
+		{"invalid", "PARAM VERSION x.y\n", sent, `ENV MOD V ` + sent + `\x`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			input := "START\n" + tc.version + "ENV ADD V " + sent + "\nBEGIN\nQUIT\n"
+			in = bufio.NewReader(strings.NewReader(input))
+			out = bufio.NewWriter(&output)
+			state = initialized
+
+			var got string
+			Run(true, func() {
+				got, _ = GetEnv("V")
+				ModEnv("V", got+`\x`)
+				Accept("")
+			}, nil)
+
+			if got != tc.want {
+				t.Errorf("the value is %q, expected %q", got, tc.want)
+			}
+			if !strings.Contains(output.String(), tc.answer+"\n") {
+				t.Errorf("expected the line %q in %q", tc.answer, output.String())
+			}
+		})
+	}
+}
+
+// TestEnvEscapingPerJob checks that the protocol version of one job is not
+// used for the next one of the same JSV process.
+func TestEnvEscapingPerJob(t *testing.T) {
+	var output bytes.Buffer
+	input := "START\nPARAM VERSION 1.1\nENV ADD V a\\tb\nBEGIN\n" +
+		"START\nENV ADD V a\\tb\nBEGIN\nQUIT\n"
+	in = bufio.NewReader(strings.NewReader(input))
+	out = bufio.NewWriter(&output)
+	state = initialized
+
+	var got []string
+	Run(true, func() {
+		value, _ := GetEnv("V")
+		got = append(got, value)
+		Accept("")
+	}, nil)
+
+	if len(got) != 2 || got[0] != "a\tb" || got[1] != `a\tb` {
+		t.Errorf("the values are %q, expected the first decoded and the second as sent", got)
+	}
+}
+
+// TestShowEnvs checks that a value with a line break is shown escaped in one
+// line and neither adds a protocol line nor ends in an error.
+func TestShowEnvs(t *testing.T) {
+	var output bytes.Buffer
+	input := "START\nPARAM VERSION 1.1\n" +
+		`ENV ADD V a\nRESULT STATE ACCEPT` + "\nSHOW\nQUIT\n"
+	in = bufio.NewReader(strings.NewReader(input))
+	out = bufio.NewWriter(&output)
+	state = initialized
+
+	Run(true, func() {}, nil)
+	commandList = make(map[string]string)
+	environmentList = make(map[string]string)
+
+	if !strings.Contains(output.String(), `LOG INFO got env jsv_env_V=a\nRESULT STATE ACCEPT`+"\n") {
+		t.Errorf("the value was not shown escaped: %q", output.String())
+	}
+	if strings.Contains(output.String(), "ERROR") {
+		t.Errorf("unexpected error: %q", output.String())
 	}
 }
