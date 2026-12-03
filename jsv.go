@@ -232,11 +232,12 @@ func ShowParams() {
 	}
 }
 
-// ShowEnvs logs the environment variables passed to the job (for client side JSV on stdout)
+// ShowEnvs logs the environment variables passed to the job (for client side JSV on stdout).
+// The values are shown escaped, as a line break in a value cannot be sent.
 func ShowEnvs() {
 	for env := range environmentList {
 		name := "jsv_env_" + env
-		sendCommand("LOG INFO got env " + name + "=" + environmentList[env])
+		sendCommand("LOG INFO got env " + name + "=" + encodeEnvValue(environmentList[env]))
 	}
 }
 

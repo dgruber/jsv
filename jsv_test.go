@@ -240,3 +240,25 @@ func TestEnvEscapingPerJob(t *testing.T) {
 		t.Errorf("the values are %q, expected the first decoded and the second as sent", got)
 	}
 }
+
+// TestShowEnvs checks that a value with a line break is shown escaped in one
+// line and neither adds a protocol line nor ends in an error.
+func TestShowEnvs(t *testing.T) {
+	var output bytes.Buffer
+	input := "START\nPARAM VERSION 1.1\n" +
+		`ENV ADD V a\nRESULT STATE ACCEPT` + "\nSHOW\nQUIT\n"
+	in = bufio.NewReader(strings.NewReader(input))
+	out = bufio.NewWriter(&output)
+	state = initialized
+
+	Run(true, func() {}, nil)
+	commandList = make(map[string]string)
+	environmentList = make(map[string]string)
+
+	if !strings.Contains(output.String(), `LOG INFO got env jsv_env_V=a\nRESULT STATE ACCEPT`+"\n") {
+		t.Errorf("the value was not shown escaped: %q", output.String())
+	}
+	if strings.Contains(output.String(), "ERROR") {
+		t.Errorf("unexpected error: %q", output.String())
+	}
+}
