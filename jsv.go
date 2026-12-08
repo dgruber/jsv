@@ -36,6 +36,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -64,7 +65,7 @@ var LoggingEnabled = false
 
 // Logfile is the path to the logfile which should be used
 // for logging when LoggingEnabled is set to true.
-var Logfile = "/tmp/jsv_logfile.log"
+var Logfile = fmt.Sprintf("/tmp/jsv_%d.log", os.Getpid())
 
 // Available parameters:
 // var jsv_cli_params = "a ar A b ckpt cwd C display dl e hard h hold_jid hold_jid_ad i inherit j jc js m M masterq notify now N noshell nostdin o ot P p pty R r shell sync S t tc terse u w wd"
@@ -122,13 +123,20 @@ func handleBeginCommand(verificationCommand func()) {
 func scriptLog(param string, param2 string) {
 	if LoggingEnabled == true && log != nil {
 		log.WriteString(param)
-		log.WriteString(param)
+		log.WriteString(param2)
+		log.WriteString("\n")
 		log.Flush()
 	}
 }
 
 // sendCommand sends the given parameter (command) to STDOUT.
 func sendCommand(param string) {
+	// A value with a line break would add protocol lines of its own; such a
+	// line is never sent, the JSV reports an error and the job is rejected.
+	if strings.ContainsAny(param, "\r\n") {
+		scriptLog("<<< ", "refusing to send a line with a line break")
+		param = "ERROR JSV script tried to send a value with a line break"
+	}
 	/* echo $@ */
 	out.WriteString(param + "\n")
 	out.Flush()
@@ -143,7 +151,7 @@ func handleEnvCommand(line string) {
 		if len(tokens) == 4 {
 			if tokens[1] == "ADD" {
 				// add a new variable
-				environmentList[tokens[2]] = tokens[3]
+				environmentList[tokens[2]] = decodeEnvValue(tokens[3])
 			}
 		}
 	} else {
@@ -224,11 +232,12 @@ func ShowParams() {
 	}
 }
 
-// ShowEnvs logs the environment variables passed to the job (for client side JSV on stdout)
+// ShowEnvs logs the environment variables passed to the job (for client side JSV on stdout).
+// The values are shown escaped, as a line break in a value cannot be sent.
 func ShowEnvs() {
 	for env := range environmentList {
 		name := "jsv_env_" + env
-		sendCommand("LOG INFO got env " + name + "=" + environmentList[env])
+		sendCommand("LOG INFO got env " + name + "=" + encodeEnvValue(environmentList[env]))
 	}
 }
 
@@ -249,15 +258,19 @@ func Run(checkEnvironment bool, verificationFunction func(), onStartFunction fun
 
 	// enable logging
 	if LoggingEnabled {
-		lf, err := os.Open(Logfile)
-		if err != nil {
-			lf, err = os.Create(Logfile)
-			if err != nil {
-				// error logfile can't be opened - disable logging
-				LoggingEnabled = false
+		// The log holds job data: append to a file of this process' user only,
+		// create it with mode 0600 and never through a symbolic link.
+		lf, err := os.OpenFile(Logfile, os.O_WRONLY|os.O_CREATE|os.O_APPEND|oNoFollow, 0600)
+		if err == nil {
+			if st, serr := lf.Stat(); serr != nil || !ownedByMe(st) {
+				lf.Close()
+				err = fmt.Errorf("log file %s belongs to another user", Logfile)
 			}
 		}
-		if LoggingEnabled {
+		if err != nil {
+			// error logfile can't be opened - disable logging
+			LoggingEnabled = false
+		} else {
 			log = bufio.NewWriter(lf)
 		}
 	}
@@ -370,18 +383,73 @@ func SubIsParam(param, subParam string) bool {
 	return exists
 }
 
+// subEntry is one entry of a sub-parameter list like l_hard: its name
+// and, if the entry has an "=", its value.
+type subEntry struct {
+	name     string
+	value    string
+	hasValue bool
+}
+
+// parseSubParams splits a sub-parameter list into its entries, in their
+// order. Like qmaster it splits only at commas outside of brackets, so a
+// resource map request "gpu=4[id=a,b]" or a string match "h=node[1,2]"
+// stays one entry, and an unmatched "]" never takes the bracket depth below
+// 0. Each entry is split at its first "=" only (CS-3320).
+func parseSubParams(list string) []subEntry {
+	var entries []subEntry
+	add := func(item string) {
+		if item == "" {
+			return
+		}
+		if name, value, found := strings.Cut(item, "="); found {
+			entries = append(entries, subEntry{name: name, value: value, hasValue: true})
+		} else {
+			entries = append(entries, subEntry{name: item})
+		}
+	}
+	depth := 0
+	start := 0
+	for i, c := range list {
+		switch c {
+		case '[':
+			depth++
+		case ']':
+			if depth > 0 {
+				depth--
+			}
+		case ',':
+			if depth == 0 {
+				add(list[start:i])
+				start = i + 1
+			}
+		}
+	}
+	add(list[start:])
+	return entries
+}
+
+// formatSubParams writes sub-parameter entries back into a list.
+func formatSubParams(entries []subEntry) string {
+	items := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.hasValue {
+			items = append(items, e.name+"="+e.value)
+		} else {
+			items = append(items, e.name)
+		}
+	}
+	return strings.Join(items, ",")
+}
+
 // SubGetParam returns the value of a sub-parameter.
 // Example: qsub -l h_vmem=1G ...
 // JSV_sub_get_param("l", "h_vmem") == "1G"
 func SubGetParam(param, subParam string) (string, bool) {
 	if value, exists := GetParam(param); exists {
-		for _, pair := range strings.Split(value, ",") {
-			sub := strings.Split(pair, "=")
-			if sub[0] == subParam {
-				if len(sub) >= 2 {
-					return sub[1], true
-				}
-				return "", true
+		for _, e := range parseSubParams(value) {
+			if e.name == subParam {
+				return e.value, true
 			}
 		}
 	}
@@ -392,17 +460,19 @@ func SubGetParam(param, subParam string) (string, bool) {
 // removing h_vmem from l_hard request list).
 func SubDelParam(param, subParam string) {
 	// only remove when the sub parameter is defined
-	if subValue, exists := SubGetParam(param, subParam); exists {
-		if subParamList, isParam := GetParam(param); isParam {
-			// replace value with "" . remove ",," and "," at the beginning
-			// or end of the string
-			newSubList := strings.Replace(subParamList, subParam+"="+subValue, "", 1)
-			cleanedUpSubList := strings.Replace(newSubList, ",,", ",", -1)
-			// beginning and end
-			if strings.HasPrefix(cleanedUpSubList, ",") {
-				cleanedUpSubList = strings.Trim(cleanedUpSubList, ",")
+	if value, exists := GetParam(param); exists {
+		entries := parseSubParams(value)
+		kept := entries[:0]
+		found := false
+		for _, e := range entries {
+			if e.name == subParam {
+				found = true
+				continue
 			}
-			SetParam(param, cleanedUpSubList)
+			kept = append(kept, e)
+		}
+		if found {
+			SetParam(param, formatSubParams(kept))
 		}
 	}
 }
@@ -412,28 +482,23 @@ func SubDelParam(param, subParam string) {
 // like a resource request (qsub -l h_vmem=1G ...). In this case the
 // function would be called like:
 // JSV_sub_add_param("l", "h_vmem", "1G")
+// An existing sub parameter is changed in place, a new one is appended.
 func SubAddParam(param, subParam, value string) {
-	// Add the parameter, overwrite, or append to the
-	// sublist.
-	if subValue, exists := SubGetParam(param, subParam); exists {
-		// Overwrite this sub parameter if it is changed only.
-		if subValue == value {
-			// the old value is the same than the new one
+	list, _ := GetParam(param)
+	entries := parseSubParams(list)
+	for i, e := range entries {
+		if e.name == subParam {
+			if e.hasValue && e.value == value {
+				// the old value is the same than the new one
+				return
+			}
+			entries[i] = subEntry{name: subParam, value: value, hasValue: true}
+			SetParam(param, formatSubParams(entries))
 			return
 		}
-		v, _ := GetParam(param)
-		// replace "..,h_vmem=1G,..." by "..,h_vmem=2G,.."
-		newSubList := strings.Replace(v, subParam+"="+subValue, subParam+"="+value, 1)
-		SetParam(param, newSubList)
-
-		return
-	} else if subParamList, isParam := GetParam(param); isParam {
-		// Append the sub parameter to existing list.
-		SetParam(param, subParamList+","+subParam+"="+value)
-		return
 	}
-	// Add parameter. It is the first sub-parameter.
-	SetParam(param, subParam+"="+value)
+	entries = append(entries, subEntry{name: subParam, value: value, hasValue: true})
+	SetParam(param, formatSubParams(entries))
 }
 
 // IsEnv returns true in the case the given environment variable
@@ -452,13 +517,13 @@ func GetEnv(envVar string) (string, bool) {
 // AddEnv adds an environment variable to a job.
 func AddEnv(envVar, value string) {
 	environmentList[envVar] = value
-	sendCommand("ENV ADD " + envVar + " " + value)
+	sendCommand("ENV ADD " + envVar + " " + encodeEnvValue(value))
 }
 
 // ModEnv modifies an environment variable of a job.
 func ModEnv(envVar, value string) {
 	environmentList[envVar] = value
-	sendCommand("ENV MOD " + envVar + " " + value)
+	sendCommand("ENV MOD " + envVar + " " + encodeEnvValue(value))
 }
 
 // DelEnv removes an environment variable from a job.
@@ -563,4 +628,72 @@ func LogWarning(message string) {
 // file of qmaster if the log level allows it.
 func LogError(message string) {
 	sendCommand("LOG ERROR " + message)
+}
+
+// envEscapes maps the characters that are escaped in environment values of
+// the JSV protocol to the letter of their escape sequence.
+var envEscapes = map[byte]byte{'\\': '\\', '\n': 'n', '\r': 'r', '\t': 't', '\a': 'a', '\b': 'b', '\v': 'v'}
+
+// envValuesEscaped reports whether the other side escapes environment values
+// in both directions. It does so from protocol version 1.1 on; with version
+// 1.0, or without a valid version, the values are passed on as they are. The
+// VERSION parameter is sent for each job before the first ENV command.
+func envValuesEscaped() bool {
+	majorText, minorText, found := strings.Cut(commandList["VERSION"], ".")
+	if !found {
+		return false
+	}
+	major, majorErr := strconv.Atoi(majorText)
+	minor, minorErr := strconv.Atoi(minorText)
+	if majorErr != nil || minorErr != nil {
+		return false
+	}
+	return major > 1 || (major == 1 && minor >= 1)
+}
+
+// encodeEnvValue escapes an environment value for the JSV protocol: a
+// backslash and the control characters become two-character sequences, so a
+// value never contains a line break and a literal "\n" stays one. Before
+// protocol version 1.1 the value is returned as it is.
+func encodeEnvValue(value string) string {
+	if !envValuesEscaped() {
+		return value
+	}
+	var b strings.Builder
+	for i := 0; i < len(value); i++ {
+		if letter, ok := envEscapes[value[i]]; ok {
+			b.WriteByte('\\')
+			b.WriteByte(letter)
+		} else {
+			b.WriteByte(value[i])
+		}
+	}
+	return b.String()
+}
+
+// decodeEnvValue reverses encodeEnvValue in one pass; an unknown sequence is
+// kept as it is. Before protocol version 1.1 the value is returned as it is.
+func decodeEnvValue(value string) string {
+	if !envValuesEscaped() {
+		return value
+	}
+	var b strings.Builder
+	for i := 0; i < len(value); i++ {
+		if value[i] == '\\' && i+1 < len(value) {
+			decoded := byte(0)
+			for c, letter := range envEscapes {
+				if letter == value[i+1] {
+					decoded = c
+					break
+				}
+			}
+			if decoded != 0 {
+				b.WriteByte(decoded)
+				i++
+				continue
+			}
+		}
+		b.WriteByte(value[i])
+	}
+	return b.String()
 }
