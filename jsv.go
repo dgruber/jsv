@@ -228,7 +228,7 @@ func handleParamCommand(line string) {
 func ShowParams() {
 	for param := range commandList {
 		name := "jsv_param_" + param
-		sendCommand("LOG INFO got param " + name + "=" + commandList[param])
+		LogInfo("got param " + name + "=" + commandList[param])
 	}
 }
 
@@ -237,7 +237,7 @@ func ShowParams() {
 func ShowEnvs() {
 	for env := range environmentList {
 		name := "jsv_env_" + env
-		sendCommand("LOG INFO got env " + name + "=" + encodeEnvValue(environmentList[env]))
+		LogInfo("got env " + name + "=" + encodeEnvValue(environmentList[env]))
 	}
 }
 
@@ -259,12 +259,12 @@ func Run(checkEnvironment bool, verificationFunction func(), onStartFunction fun
 	// enable logging
 	if LoggingEnabled {
 		// The log holds job data: append to a file of this process' user only,
-		// create it with mode 0600 and never through a symbolic link.
+		// create it with mode 0600 and never through a symbolic or hard link.
 		lf, err := os.OpenFile(Logfile, os.O_WRONLY|os.O_CREATE|os.O_APPEND|oNoFollow, 0600)
 		if err == nil {
-			if st, serr := lf.Stat(); serr != nil || !ownedByMe(st) {
+			if st, serr := lf.Stat(); serr != nil || !isPrivateFile(st) {
 				lf.Close()
-				err = fmt.Errorf("log file %s belongs to another user", Logfile)
+				err = fmt.Errorf("log file %s belongs to another user or has a hard link", Logfile)
 			}
 		}
 		if err != nil {
@@ -483,21 +483,25 @@ func SubDelParam(param, subParam string) {
 // function would be called like:
 // JSV_sub_add_param("l", "h_vmem", "1G")
 // An existing sub parameter is changed in place, a new one is appended.
+// With an empty value the sub parameter is written without "=", as it is
+// needed for lists like q_hard: SubAddParam("q_hard", "long.q", "").
 func SubAddParam(param, subParam, value string) {
 	list, _ := GetParam(param)
 	entries := parseSubParams(list)
+	// An empty value gives an entry without "=", like a queue in q_hard.
+	entry := subEntry{name: subParam, value: value, hasValue: value != ""}
 	for i, e := range entries {
 		if e.name == subParam {
-			if e.hasValue && e.value == value {
-				// the old value is the same than the new one
+			if e == entry {
+				// the old entry is the same than the new one
 				return
 			}
-			entries[i] = subEntry{name: subParam, value: value, hasValue: true}
+			entries[i] = entry
 			SetParam(param, formatSubParams(entries))
 			return
 		}
 	}
-	entries = append(entries, subEntry{name: subParam, value: value, hasValue: true})
+	entries = append(entries, entry)
 	SetParam(param, formatSubParams(entries))
 }
 
@@ -613,21 +617,33 @@ func SendEnv() {
 // In case of an server side JSV the output appears in the messages
 // file of qmaster if the log level allows it.
 func LogInfo(message string) {
-	sendCommand("LOG INFO " + message)
+	sendLogCommand("INFO", message)
 }
 
 // LogWarning logs the string provided as argument as warning.
 // In case of an server side JSV the output appears in the messages
 // file of qmaster if the log level allows it.
 func LogWarning(message string) {
-	sendCommand("LOG WARNING " + message)
+	sendLogCommand("WARNING", message)
 }
 
 // LogError logs the string provided as argument as error.
 // In case of an server side JSV the output appears in the messages
 // file of qmaster if the log level allows it.
 func LogError(message string) {
-	sendCommand("LOG ERROR " + message)
+	sendLogCommand("ERROR", message)
+}
+
+// lineBreaks replaces each line break inside of a log message by a blank.
+var lineBreaks = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
+
+// sendLogCommand sends a log message of the given level as one line. A log
+// message must not cost the job: other than for PARAM, ENV and RESULT lines,
+// line breaks at the end are cut and the ones inside become a blank. A blank
+// and not "\n", which would look like an escaped environment value.
+func sendLogCommand(level, message string) {
+	message = lineBreaks.Replace(strings.TrimRight(message, "\r\n"))
+	sendCommand("LOG " + level + " " + message)
 }
 
 // envEscapes maps the characters that are escaped in environment values of

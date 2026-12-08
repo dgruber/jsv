@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -119,8 +120,11 @@ func TestSubParams(t *testing.T) {
 }
 
 // TestLogfileSafe checks that logging creates a private file, appends both
-// parts of a log line and never writes through a symbolic link.
+// parts of a log line and never writes through a symbolic or hard link.
 func TestLogfileSafe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes, owners and O_NOFOLLOW are not available on Windows")
+	}
 	dir := t.TempDir()
 	run := func(logfile string) {
 		Logfile = logfile
@@ -153,6 +157,73 @@ func TestLogfileSafe(t *testing.T) {
 	run(dir + "/link.log")
 	if _, err := os.Stat(dir + "/target"); err == nil {
 		t.Errorf("the log was written through a symbolic link")
+	}
+
+	// a hard link to another file of the same user (issue #7)
+	if err := os.WriteFile(dir+"/other", []byte("mine\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(dir+"/other", dir+"/hardlink.log"); err != nil {
+		t.Skipf("no hard links here: %v", err)
+	}
+	LoggingEnabled = true
+	run(dir + "/hardlink.log")
+	if content, _ := os.ReadFile(dir + "/other"); string(content) != "mine\n" {
+		t.Errorf("the log was written through a hard link: %q", content)
+	}
+}
+
+// TestLogLineBreaks checks that a line break in a log message does not cost
+// the job: it is cut at the end and becomes a blank inside (issue #4).
+func TestLogLineBreaks(t *testing.T) {
+	var output bytes.Buffer
+	out = bufio.NewWriter(&output)
+	commandList = map[string]string{}
+	environmentList = map[string]string{"V": "a\nb"}
+
+	LogInfo("checked job\n")
+	LogWarning("two\nlines\r\n")
+	LogError("a\r\nb\rc\n\n")
+	ShowEnvs()
+
+	want := "LOG INFO checked job\n" +
+		"LOG WARNING two lines\n" +
+		"LOG ERROR a b c\n" +
+		"LOG INFO got env jsv_env_V=a b\n"
+	if output.String() != want {
+		t.Errorf("got %q, expected %q", output.String(), want)
+	}
+}
+
+// TestSubParamsWithoutValue checks lists like q_hard, whose entries have no
+// value: an empty value never writes "name=" (issue #5).
+func TestSubParamsWithoutValue(t *testing.T) {
+	var output bytes.Buffer
+	out = bufio.NewWriter(&output)
+	commandList = map[string]string{"q_hard": "long.q,short.q", "l_hard": "h_rt=10"}
+
+	SubAddParam("q_hard", "long.q", "")
+	if output.Len() != 0 {
+		t.Errorf("adding an existing queue sent %q", output.String())
+	}
+	SubAddParam("q_hard", "all.q", "")
+	if got, _ := GetParam("q_hard"); got != "long.q,short.q,all.q" {
+		t.Errorf("adding all.q gave %q", got)
+	}
+	SubAddParam("l_hard", "h_rt", "")
+	if got, _ := GetParam("l_hard"); got != "h_rt" {
+		t.Errorf("an empty value for h_rt gave %q", got)
+	}
+	SubAddParam("l_hard", "h_rt", "20")
+	if got, _ := GetParam("l_hard"); got != "h_rt=20" {
+		t.Errorf("a value for h_rt gave %q", got)
+	}
+	SubAddParam("pe_name", "mpi", "")
+	if got, _ := GetParam("pe_name"); got != "mpi" {
+		t.Errorf("the first entry of a new list gave %q", got)
+	}
+	if strings.Contains(output.String(), "=\n") || strings.Contains(output.String(), "=,") {
+		t.Errorf("an entry with \"=\" and no value was sent: %q", output.String())
 	}
 }
 
