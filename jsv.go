@@ -518,16 +518,33 @@ func GetEnv(envVar string) (string, bool) {
 	return env, exists
 }
 
-// AddEnv adds an environment variable to a job.
+// AddEnv adds an environment variable to a job. The JSV protocol has no
+// empty value: with an empty value, or a name that is empty or contains a
+// blank, nothing is set and the job is rejected. Use DelEnv to remove a
+// variable.
 func AddEnv(envVar, value string) {
-	environmentList[envVar] = value
-	sendCommand("ENV ADD " + envVar + " " + encodeEnvValue(value))
+	sendEnvCommand("ADD", envVar, value)
 }
 
-// ModEnv modifies an environment variable of a job.
+// ModEnv modifies an environment variable of a job. Like for AddEnv the
+// value must not be empty.
 func ModEnv(envVar, value string) {
+	sendEnvCommand("MOD", envVar, value)
+}
+
+// sendEnvCommand sends an ENV ADD or ENV MOD line. Qmaster does not accept
+// such a line without a name or without a value: it rejects the job, stops
+// reading and leaves the rest of the answer of this JSV for the next job
+// (CS-3415). So such a line is never sent. The JSV reports an error instead:
+// the job is rejected as well, but the JSV is started anew and no answer is
+// left behind.
+func sendEnvCommand(action, envVar, value string) {
+	if value == "" || envVar == "" || strings.Contains(envVar, " ") {
+		sendCommand(fmt.Sprintf("ERROR JSV script tried to set environment variable %q without a valid name or without a value", envVar))
+		return
+	}
 	environmentList[envVar] = value
-	sendCommand("ENV MOD " + envVar + " " + encodeEnvValue(value))
+	sendCommand("ENV " + action + " " + envVar + " " + encodeEnvValue(value))
 }
 
 // DelEnv removes an environment variable from a job.

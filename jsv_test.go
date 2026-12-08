@@ -333,3 +333,48 @@ func TestShowEnvs(t *testing.T) {
 		t.Errorf("unexpected error: %q", output.String())
 	}
 }
+
+// TestEnvWithoutValue checks that an ENV line without a value or with an
+// unusable name is never sent, as qmaster would leave the rest of the answer
+// for the next job (CS-3415). The JSV reports an error instead.
+func TestEnvWithoutValue(t *testing.T) {
+	tests := []struct {
+		name string
+		set  func()
+	}{
+		{"AddEnv without value", func() { AddEnv("V", "") }},
+		{"ModEnv without value", func() { ModEnv("V", "") }},
+		{"AddEnv without name", func() { AddEnv("", "x") }},
+		{"ModEnv with a blank in the name", func() { ModEnv("A B", "x") }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var output bytes.Buffer
+			out = bufio.NewWriter(&output)
+			commandList = map[string]string{}
+			environmentList = map[string]string{"V": "old"}
+
+			tc.set()
+
+			got := output.String()
+			if !strings.HasPrefix(got, "ERROR ") || strings.Count(got, "\n") != 1 {
+				t.Errorf("expected one ERROR line, got %q", got)
+			}
+			if strings.Contains(got, "ENV ") {
+				t.Errorf("an ENV line was sent: %q", got)
+			}
+			if value, _ := GetEnv("V"); value != "old" || len(environmentList) != 1 {
+				t.Errorf("the environment was changed: %q", environmentList)
+			}
+		})
+	}
+
+	var output bytes.Buffer
+	out = bufio.NewWriter(&output)
+	environmentList = map[string]string{}
+	AddEnv("A", "x")
+	ModEnv("A", "y z")
+	if output.String() != "ENV ADD A x\nENV MOD A y z\n" {
+		t.Errorf("valid values gave %q", output.String())
+	}
+}
